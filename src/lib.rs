@@ -2,6 +2,7 @@
 
 use iced_core::{
     Animation, Color, Event, Layout, Length, Pixels, Point, Rectangle, Shell, Size, Vector, Widget,
+    animation::Interpolable,
     border::{self, Radius},
     layout::Limits,
     length::{Bounds, Constraint},
@@ -102,6 +103,8 @@ where
     on_drag: Option<Box<dyn Fn(f32) -> Message + 'a>>,
     on_drag_start: Option<Box<dyn Fn() -> Message + 'a>>,
     on_drag_end: Option<Box<dyn Fn() -> Message + 'a>>,
+    on_grab: Option<Box<dyn Fn() -> Message + 'a>>,
+    on_release: Option<Box<dyn Fn() -> Message + 'a>>,
     on_double_click: Option<Box<dyn Fn() -> Message + 'a>>,
 }
 
@@ -123,12 +126,14 @@ where
                 handle_width: 11.0,
                 spacing: 0.0,
                 duration: Duration::from_millis(100),
-                delay: Duration::from_millis(100),
+                delay: Duration::default(),
             },
             class: Theme::default(),
             on_drag: None,
             on_drag_start: None,
             on_drag_end: None,
+            on_grab: None,
+            on_release: None,
             on_double_click: None,
         }
     }
@@ -220,6 +225,75 @@ where
         self
     }
 
+    /// Sets the message emitted when the [`Split`] is grabbed.
+    #[must_use]
+    pub fn on_grab(self, on_grab: Message) -> Self
+    where
+        Message: Clone,
+    {
+        self.on_grab_maybe(Some(on_grab))
+    }
+
+    /// Sets the message emitted when the [`Split`] is grabbed, if `Some`.
+    #[must_use]
+    pub fn on_grab_maybe(self, on_grab_maybe: Option<Message>) -> Self
+    where
+        Message: Clone,
+    {
+        self.on_grab_with_maybe(on_grab_maybe.map(|on_grab| move || on_grab.clone()))
+    }
+
+    /// Sets the function to emit messages when the [`Split`] is grabbed.
+    #[must_use]
+    pub fn on_grab_with(self, on_grab_with: impl Fn() -> Message + 'a) -> Self {
+        self.on_grab_with_maybe(Some(on_grab_with))
+    }
+
+    /// Sets the function to emit messages when the [`Split`] is grabbed, if `Some`.
+    #[must_use]
+    pub fn on_grab_with_maybe(
+        mut self,
+        on_grab_with_maybe: Option<impl Fn() -> Message + 'a>,
+    ) -> Self {
+        self.on_grab = on_grab_with_maybe.map(|on_grab_with| Box::from(on_grab_with) as _);
+        self
+    }
+
+    /// Sets the message emitted when the [`Split`] is released.
+    #[must_use]
+    pub fn on_release(self, on_release: Message) -> Self
+    where
+        Message: Clone,
+    {
+        self.on_release_maybe(Some(on_release))
+    }
+
+    /// Sets the message emitted when the [`Split`] is released, if `Some`.
+    #[must_use]
+    pub fn on_release_maybe(self, on_release_maybe: Option<Message>) -> Self
+    where
+        Message: Clone,
+    {
+        self.on_release_with_maybe(on_release_maybe.map(|on_release| move || on_release.clone()))
+    }
+
+    /// Sets the function to emit messages when the [`Split`] is released.
+    #[must_use]
+    pub fn on_release_with(self, on_release_with: impl Fn() -> Message + 'a) -> Self {
+        self.on_release_with_maybe(Some(on_release_with))
+    }
+
+    /// Sets the function to emit messages when the [`Split`] is released, if `Some`.
+    #[must_use]
+    pub fn on_release_with_maybe(
+        mut self,
+        on_release_with_maybe: Option<impl Fn() -> Message + 'a>,
+    ) -> Self {
+        self.on_release =
+            on_release_with_maybe.map(|on_release_with| Box::from(on_release_with) as _);
+        self
+    }
+
     /// Sets the message emitted when the [`Split`] is double-clicked.
     #[must_use]
     pub fn on_double_click(self, on_double_click: Message) -> Self
@@ -285,16 +359,16 @@ where
         self
     }
 
-    /// Sets the duration of the [`Split`]'s focus and unfocus transitions.
+    /// Sets the duration of the [`Split`]'s animation transitions.
     #[must_use]
-    pub fn focus_duration(mut self, duration: Duration) -> Self {
+    pub fn animation_duration(mut self, duration: Duration) -> Self {
         self.info.duration = duration;
         self
     }
 
-    /// Sets the delay of the [`Split`]'s focus and unfocus transitions.
+    /// Sets the delay of the [`Split`]'s animation transitions.
     #[must_use]
-    pub fn focus_delay(mut self, delay: Duration) -> Self {
+    pub fn animation_delay(mut self, delay: Duration) -> Self {
         self.info.delay = delay;
         self
     }
@@ -326,17 +400,19 @@ struct Update {
 
 #[derive(Default)]
 enum Action {
+    Grab,
     Drag {
         split_at: f32,
         started: bool,
     },
     DragEnd,
+    Release,
     DoubleClick,
     #[default]
     None,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Status {
     Dragging,
     Grabbed,
@@ -349,7 +425,8 @@ struct State {
     status: Status,
     last_click: Option<Click>,
     start_layout: f32,
-    mix: Animation<bool>,
+    hovered: Animation<bool>,
+    grabbed: Animation<bool>,
     now: Instant,
     duration: Duration,
     delay: Duration,
@@ -361,7 +438,10 @@ impl State {
             status: Status::Idle,
             last_click: None,
             start_layout: 0.0,
-            mix: Animation::new(false)
+            hovered: Animation::new(false)
+                .duration(info.duration)
+                .delay(info.delay),
+            grabbed: Animation::new(false)
                 .duration(info.duration)
                 .delay(info.delay),
             now: Instant::now(),
@@ -372,11 +452,20 @@ impl State {
 
     fn diff(&mut self, info: &SplitInfo) {
         if self.duration != info.duration || self.delay != info.delay {
-            self.mix = self.mix.clone().duration(info.duration).delay(info.delay);
+            self.hovered = self
+                .hovered
+                .clone()
+                .duration(info.duration)
+                .delay(info.delay);
+            self.grabbed = self
+                .grabbed
+                .clone()
+                .duration(info.duration)
+                .delay(info.delay);
         }
     }
 
-    fn hovering(&self, bounds: Rectangle, cursor: Cursor, info: &SplitInfo) -> Status {
+    fn status(&self, bounds: Rectangle, cursor: Cursor, info: &SplitInfo) -> Status {
         let cross_direction = info.direction.select(bounds.width, bounds.height).0;
 
         let layout = self.start_layout + info.spacing;
@@ -410,9 +499,14 @@ impl State {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             self.now = *now;
 
-            self.mix
-                .go_mut(draggable && self.status != Status::Idle, self.now);
-            update.request_redraw = self.mix.is_animating(self.now);
+            let hovered = draggable && self.status != Status::Idle;
+            let grabbed = hovered && self.status != Status::Hovering;
+
+            self.hovered.go_mut(hovered, self.now);
+            self.grabbed.go_mut(grabbed, self.now);
+
+            update.request_redraw =
+                self.hovered.is_animating(self.now) || self.grabbed.is_animating(self.now);
 
             return update;
         }
@@ -436,6 +530,8 @@ impl State {
                         .map_or(Status::Grabbed, |_| Status::DoubleClicked);
 
                     update.capture = true;
+                    update.request_redraw = true;
+                    update.action = Action::Grab;
                 }
                 mouse::Event::CursorMoved {
                     position: Point { x, y },
@@ -455,26 +551,30 @@ impl State {
                             let started = self.status != Status::Dragging;
                             self.status = Status::Dragging;
 
-                            update.action = Action::Drag { split_at, started };
                             update.capture = true;
+                            update.action = Action::Drag { split_at, started };
                         }
                     }
                     _ => {
-                        let focused = self.status != Status::Idle;
-                        self.status = self.hovering(bounds, cursor, info);
-                        update.request_redraw = (self.status != Status::Idle) != focused;
+                        let status = self.status;
+                        self.status = self.status(bounds, cursor, info);
+                        update.request_redraw = self.status != status;
                     }
                 },
                 mouse::Event::ButtonReleased(mouse::Button::Left) => match self.status {
                     Status::Dragging => {
-                        let focused = self.status != Status::Idle;
-                        self.status = self.hovering(bounds, cursor, info);
-                        update.request_redraw = (self.status != Status::Idle) != focused;
+                        self.status = self.status(bounds, cursor, info);
+                        update.request_redraw = true;
                         update.action = Action::DragEnd;
                     }
-                    Status::Grabbed => self.status = Status::Hovering,
+                    Status::Grabbed => {
+                        self.status = Status::Hovering;
+                        update.request_redraw = true;
+                        update.action = Action::Release;
+                    }
                     Status::DoubleClicked => {
                         self.status = Status::Hovering;
+                        update.request_redraw = true;
                         update.action = Action::DoubleClick;
                     }
                     _ => {}
@@ -493,36 +593,16 @@ impl State {
         hint_factor: Option<f32>,
         info: &SplitInfo,
     ) -> (Quad, Color) {
-        let color = self
-            .mix
-            .interpolate(style.unfocused.color, style.focused.color, self.now);
-
-        let width = self
-            .mix
-            .interpolate(style.unfocused.width, style.focused.width, self.now);
-
-        let radius = Radius {
-            top_left: self.mix.interpolate(
-                style.unfocused.radius.top_left,
-                style.focused.radius.top_left,
-                self.now,
-            ),
-            top_right: self.mix.interpolate(
-                style.unfocused.radius.top_right,
-                style.focused.radius.top_right,
-                self.now,
-            ),
-            bottom_right: self.mix.interpolate(
-                style.unfocused.radius.bottom_right,
-                style.focused.radius.bottom_right,
-                self.now,
-            ),
-            bottom_left: self.mix.interpolate(
-                style.unfocused.radius.bottom_left,
-                style.focused.radius.bottom_left,
-                self.now,
-            ),
-        };
+        let StyleSheet {
+            color,
+            width,
+            radius,
+        } = self.hovered.interpolate(
+            style.idle,
+            self.grabbed
+                .interpolate(style.hovered, style.grabbed, self.now),
+            self.now,
+        );
 
         let cross_direction = info.direction.select(bounds.width, bounds.height).0;
         let layout = self.start_layout + info.spacing + (info.handle_width - width) / 2.0;
@@ -685,6 +765,11 @@ where
         );
 
         match update.action {
+            Action::Grab => {
+                if let Some(on_grab) = &self.on_grab {
+                    shell.publish(on_grab());
+                }
+            }
             Action::Drag { split_at, started } => {
                 if started && let Some(on_drag_start) = &self.on_drag_start {
                     shell.publish(on_drag_start());
@@ -695,15 +780,26 @@ where
                 }
             }
             Action::DragEnd => {
+                if let Some(on_release) = &self.on_release {
+                    shell.publish(on_release());
+                }
+
                 if let Some(on_drag_end) = &self.on_drag_end {
                     shell.publish(on_drag_end());
-                    shell.capture_event();
+                }
+            }
+            Action::Release => {
+                if let Some(on_release) = &self.on_release {
+                    shell.publish(on_release());
                 }
             }
             Action::DoubleClick => {
+                if let Some(on_release) = &self.on_release {
+                    shell.publish(on_release());
+                }
+
                 if let Some(on_double_click) = &self.on_double_click {
                     shell.publish(on_double_click());
-                    shell.capture_event();
                 }
             }
             Action::None => {}
@@ -838,18 +934,20 @@ where
 }
 
 /// The [style](Style) of a [`Split`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
-    /// The [`StyleSheet`] of the [`Split`] while it's unfocused.
-    pub unfocused: StyleSheet,
-    /// The [`StyleSheet`] of the [`Split`] while it's focused.
-    pub focused: StyleSheet,
+    /// The [`StyleSheet`] of the [`Split`] while it's idle.
+    pub idle: StyleSheet,
+    /// The [`StyleSheet`] of the [`Split`] while it's hovered.
+    pub hovered: StyleSheet,
+    /// The [`StyleSheet`] of the [`Split`] while it's grabbed.
+    pub grabbed: StyleSheet,
     /// Whether the separator should be snapped to the pixel grid.
     pub snap: bool,
 }
 
 /// The [stylesheet](StyleSheet) of a [`Split`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StyleSheet {
     /// The color of the separator.
     pub color: Color,
@@ -857,6 +955,33 @@ pub struct StyleSheet {
     pub width: f32,
     /// The radius of the corners of the separator.
     pub radius: Radius,
+}
+
+impl Interpolable for StyleSheet {
+    fn interpolated(&self, other: Self, ratio: f32) -> Self {
+        Self {
+            color: self.color.interpolated(other.color, ratio),
+            width: self.width.interpolated(other.width, ratio),
+            radius: Radius {
+                top_left: self
+                    .radius
+                    .top_left
+                    .interpolated(other.radius.top_left, ratio),
+                top_right: self
+                    .radius
+                    .top_right
+                    .interpolated(other.radius.top_right, ratio),
+                bottom_right: self
+                    .radius
+                    .bottom_right
+                    .interpolated(other.radius.bottom_right, ratio),
+                bottom_left: self
+                    .radius
+                    .bottom_left
+                    .interpolated(other.radius.bottom_left, ratio),
+            },
+        }
+    }
 }
 
 /// The [theme catalog](Catalog) of a [`Split`].
@@ -892,12 +1017,17 @@ pub fn default(theme: &iced_core::Theme) -> Style {
     let palette = theme.palette();
 
     Style {
-        unfocused: StyleSheet {
+        idle: StyleSheet {
             color: palette.background.strong.color,
             width: 1.0,
             radius: 0.5.into(),
         },
-        focused: StyleSheet {
+        hovered: StyleSheet {
+            color: palette.background.strong.color,
+            width: 5.0,
+            radius: 2.5.into(),
+        },
+        grabbed: StyleSheet {
             color: palette.primary.base.color,
             width: 5.0,
             radius: 2.5.into(),
